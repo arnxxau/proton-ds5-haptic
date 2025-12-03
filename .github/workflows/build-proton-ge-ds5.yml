@@ -1,0 +1,282 @@
+name: Build Proton-GE with DS5 Haptic Patches
+
+on:
+  # Automatic trigger: Push a tag like GE-Proton10-25-dualsense
+  push:
+    tags:
+      - 'GE-Proton*-dualsense'
+
+  # Manual trigger: Specify upstream version manually
+  workflow_dispatch:
+    inputs:
+      proton_version:
+        description: 'Upstream Proton-GE version (e.g., GE-Proton10-25)'
+        required: true
+        type: string
+
+permissions:
+  contents: write  # Required to create releases and upload assets
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout DS5 haptic patches repo
+        uses: actions/checkout@v4
+
+      - name: Determine build and upstream version
+        id: vars
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            # Manual trigger: use the input version
+            PROTON_TAG="${{ inputs.proton_version }}"
+            BUILD_NAME="${PROTON_TAG}-dualsense"
+            echo "Mode: Manual workflow dispatch"
+            echo "Upstream version: $PROTON_TAG"
+            echo "Build name: $BUILD_NAME"
+          else
+            # Tag trigger: derive upstream version from tag
+            RAW_TAG="${GITHUB_REF_NAME}"
+            BUILD_NAME="$RAW_TAG"
+            PROTON_TAG="${RAW_TAG%-dualsense}"
+            echo "Mode: Tag push"
+            echo "Tag pushed: $RAW_TAG"
+            echo "Upstream version: $PROTON_TAG"
+            echo "Build name: $BUILD_NAME"
+          fi
+
+          echo "build_name=$BUILD_NAME" >> "$GITHUB_OUTPUT"
+          echo "proton_tag=$PROTON_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Clone upstream proton-ge-custom
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Cloning proton-ge-custom..."
+          git clone --recurse-submodules https://github.com/GloriousEggroll/proton-ge-custom.git
+
+          cd proton-ge-custom
+
+          echo "Checking out tag: ${{ steps.vars.outputs.proton_tag }}"
+          if ! git checkout "${{ steps.vars.outputs.proton_tag }}"; then
+            echo "ERROR: Failed to checkout tag ${{ steps.vars.outputs.proton_tag }}"
+            echo "Available tags:"
+            git tag -l | grep -E "^GE-Proton" | tail -20
+            exit 1
+          fi
+
+          echo "Successfully checked out ${{ steps.vars.outputs.proton_tag }}"
+          git log -1 --oneline
+
+      - name: Copy DS5 haptic patches into proton-ge-custom
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          PROTON_DIR="$ROOT/proton-ge-custom"
+
+          echo "Copying patches from root directory..."
+          patch_count=0
+
+          for p in "$ROOT"/*.patch; do
+            [ -e "$p" ] || continue
+            fname="$(basename "$p")"
+            echo "  Copying: $fname"
+            cp "$p" "$PROTON_DIR/patches/$fname"
+            ((patch_count++))
+          done
+
+          echo "Copied $patch_count patch files"
+
+          if [ $patch_count -eq 0 ]; then
+            echo "ERROR: No patch files found in repository root"
+            exit 1
+          fi
+
+      - name: Register DS5 patches in protonprep script
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          PROTON_DIR="$ROOT/proton-ge-custom"
+          SCRIPT="$PROTON_DIR/patches/protonprep-valve-staging.sh"
+
+          if [ ! -f "$SCRIPT" ]; then
+            echo "ERROR: protonprep-valve-staging.sh not found at $SCRIPT"
+            exit 1
+          fi
+
+          echo "Registering DS5 patches in $SCRIPT..."
+
+          # Check if marker exists
+          if ! grep -q "#WINE CUSTOM PATCHES" "$SCRIPT"; then
+            echo "WARNING: '#WINE CUSTOM PATCHES' marker not found in script"
+            echo "Available markers:"
+            grep -E "^#[A-Z]+" "$SCRIPT" | head -10
+            echo ""
+            echo "Attempting to add patches anyway after the header..."
+          fi
+
+          for p in "$ROOT"/*.patch; do
+            [ -e "$p" ] || continue
+            fname="$(basename "$p")"
+
+            # Skip if already registered
+            if grep -q "$fname" "$SCRIPT"; then
+              echo "  Already registered: $fname (skipping)"
+              continue
+            fi
+
+            # Insert patch command after the marker
+            if grep -q "#WINE CUSTOM PATCHES" "$SCRIPT"; then
+              sed -i "/#WINE CUSTOM PATCHES/a \    patch -Np1 < ../patches/$fname" "$SCRIPT"
+            else
+              # Fallback: add at the beginning of the script after the shebang
+              sed -i "2a \    patch -Np1 < ../patches/$fname" "$SCRIPT"
+            fi
+
+            echo "  Registered: $fname"
+          done
+
+          echo ""
+          echo "Patch commands added. Verifying..."
+          echo "Lines containing our patches:"
+          grep -n "\.patch" "$SCRIPT" | grep -E "(0001|0002|0003|0004|0005)" || echo "  (grep found no matches - this may be OK if patches were already present)"
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd proton-ge-custom
+
+          echo "Running protonprep-valve-staging.sh..."
+          echo "----------------------------------------"
+
+          if ! ./patches/protonprep-valve-staging.sh &> patchlog.txt; then
+            echo "ERROR: Patch script failed"
+            echo ""
+            echo "Last 100 lines of patch log:"
+            tail -100 patchlog.txt
+            exit 1
+          fi
+
+          echo "Patch script completed"
+          echo ""
+          echo "Checking for patch failures..."
+
+          if grep -iE "fail|error|reject" patchlog.txt | grep -v "can't find file to patch" | grep -v "ignored"; then
+            echo ""
+            echo "ERROR: Patch failures detected"
+            echo ""
+            echo "Full patch log:"
+            cat patchlog.txt
+            exit 1
+          fi
+
+          echo "All patches applied successfully"
+
+      - name: Build Proton-GE (redist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          PROTON_DIR="$ROOT/proton-ge-custom"
+          BUILD_NAME="${{ steps.vars.outputs.build_name }}"
+
+          echo "Building Proton-GE: $BUILD_NAME"
+          echo "========================================"
+
+          # Create build directory
+          mkdir -p build
+          cd build
+
+          # Configure
+          echo ""
+          echo "Running configure..."
+          "$PROTON_DIR/configure.sh" --build-name="$BUILD_NAME"
+
+          # Build redist (this will take a while)
+          echo ""
+          echo "Building redist tarball (this may take 30-60 minutes)..."
+          make redist
+
+          # Verify tarball was created
+          if [ ! -f "${BUILD_NAME}.tar.gz" ]; then
+            echo "ERROR: Tarball ${BUILD_NAME}.tar.gz was not created"
+            ls -lah
+            exit 1
+          fi
+
+          # Copy tarball to repo root
+          echo ""
+          echo "Build complete!"
+          ls -lh "${BUILD_NAME}.tar.gz"
+          cp "${BUILD_NAME}.tar.gz" "$ROOT/"
+
+      - name: Generate release notes
+        id: release_notes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Generate list of patches
+          echo "PATCH_LIST<<EOF" >> "$GITHUB_OUTPUT"
+          for p in *.patch; do
+            [ -e "$p" ] || continue
+            echo "- \`$p\`" >> "$GITHUB_OUTPUT"
+          done
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+          # Generate full release body
+          cat > release_body.md <<EOF
+          # Proton-GE with DS5 Haptic Support
+
+          Built from upstream **${{ steps.vars.outputs.proton_tag }}** with DS5 haptic patches.
+
+          ## Patches Applied
+          $(for p in *.patch; do [ -e "$p" ] && echo "- \`$p\`"; done)
+
+          ## Installation
+          1. Download \`${{ steps.vars.outputs.build_name }}.tar.gz\`
+          2. Extract to \`~/.steam/root/compatibilitytools.d/\`
+          3. Restart Steam
+          4. Select this Proton version in game properties
+
+          ## Features
+          - DualSense haptic feedback support
+          - Controller speaker audio support
+          - Hotplug support for controllers
+
+          ---
+          *Automated build from [proton-ds5-haptic](https://github.com/${{ github.repository }})*
+          EOF
+
+          echo "Release notes generated:"
+          cat release_body.md
+
+      - name: Create GitHub Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('{0}-dualsense', inputs.proton_version) || github.ref_name }}
+          release_name: ${{ steps.vars.outputs.build_name }}
+          draft: false
+          prerelease: false
+          body_path: release_body.md
+
+      - name: Upload Proton tarball to release
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: ./${{ steps.vars.outputs.build_name }}.tar.gz
+          asset_name: ${{ steps.vars.outputs.build_name }}.tar.gz
+          asset_content_type: application/gzip
